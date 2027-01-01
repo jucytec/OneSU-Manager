@@ -11,10 +11,29 @@ elseif(ANDROID_ABI STREQUAL "x86_64")
 elseif(ANDROID_ABI STREQUAL "riscv64")
     set(NDK_TRIPLE "riscv64-linux-android")
 endif()
-include_directories("/opt/android-ndk-r27d/toolchains/llvm/prebuilt/linux-arm64/sysroot/usr/include/c++/v1")
+# The checked-in paths point at a maintainer-local NDK layout that GitHub-hosted
+# x86_64 runners do not have, which makes the Manager APK fail to link in CI.
+# Prefer that layout when it exists; otherwise use the NDK Gradle already selected.
+set(KSU_LIBCXX_PREBUILT "/opt/android-ndk-r27d/toolchains/llvm/prebuilt/linux-arm64")
+if(NOT EXISTS "${KSU_LIBCXX_PREBUILT}/sysroot/usr/lib/${NDK_TRIPLE}/libc++_static.a")
+    set(_ksu_ndk "")
+    if(ANDROID_NDK)
+        set(_ksu_ndk "${ANDROID_NDK}")
+    elseif(CMAKE_ANDROID_NDK)
+        set(_ksu_ndk "${CMAKE_ANDROID_NDK}")
+    endif()
+    foreach(_host linux-x86_64 linux-aarch64 linux-arm64 darwin-x86_64 darwin-arm64)
+        if(_ksu_ndk AND EXISTS "${_ksu_ndk}/toolchains/llvm/prebuilt/${_host}/sysroot/usr/lib/${NDK_TRIPLE}/libc++_static.a")
+            set(KSU_LIBCXX_PREBUILT "${_ksu_ndk}/toolchains/llvm/prebuilt/${_host}")
+            break()
+        endif()
+    endforeach()
+endif()
+message(STATUS "KernelSU libc++ prebuilt: ${KSU_LIBCXX_PREBUILT}")
+include_directories("${KSU_LIBCXX_PREBUILT}/sysroot/usr/include/c++/v1")
 link_libraries(
-    "/opt/android-ndk-r27d/toolchains/llvm/prebuilt/linux-arm64/sysroot/usr/lib/${NDK_TRIPLE}/libc++_static.a"
-    "/opt/android-ndk-r27d/toolchains/llvm/prebuilt/linux-arm64/sysroot/usr/lib/${NDK_TRIPLE}/libc++abi.a"
+    "${KSU_LIBCXX_PREBUILT}/sysroot/usr/lib/${NDK_TRIPLE}/libc++_static.a"
+    "${KSU_LIBCXX_PREBUILT}/sysroot/usr/lib/${NDK_TRIPLE}/libc++abi.a"
 )
 add_library(kernelsu SHARED jni.cc ksu.cc)
 target_include_directories(kernelsu PRIVATE .)
