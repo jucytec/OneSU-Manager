@@ -1,5 +1,5 @@
 use std::{
-    ffi::CString,
+    ffi::{CStr, CString},
     fs::{File, OpenOptions},
     io::Write,
     os::fd::{AsRawFd, OwnedFd},
@@ -27,9 +27,10 @@ use rustix::{
 
 use crate::{
     assets, defs,
-    init_event::{on_boot_completed, on_post_fs_data, on_services, run_stage},
-    ksucalls,
-    module::ScriptWait,
+    init_event::{on_boot_completed, on_post_fs_data, on_services, run_late_load_stage, run_stage},
+    ksucalls, metamodule,
+    module::{ScriptWait, handle_updated_modules, prune_modules},
+    restorecon,
     utils::{self, switch_mnt_ns},
 };
 
@@ -46,6 +47,10 @@ const SERVICE_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const POST_FS_DATA_WATCHDOG: Duration = Duration::from_secs(60);
 /// Upper bound for one `/system/bin/stop` or `/system/bin/start` invocation.
 const SERVICE_COMMAND_TIMEOUT: Duration = Duration::from_secs(12);
+/// Upper bound for waiting on zygote to stop during a late-load soft reboot.
+const ZYGOTE_STOP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Upper bound for late-load module stages before the watchdog restarts zygote.
+const LATE_LOAD_STAGE_WATCHDOG: Duration = Duration::from_secs(45);
 /// Services stopped/started by AOSP's /system/bin/stop and start.
 const DEFAULT_SERVICES: [&str; 4] = ["netd", "surfaceflinger", "audioserver", "zygote"];
 
@@ -139,6 +144,31 @@ fn terminate_waitsys(waitsys: &mut Option<Waitsys>) {
     }
 }
 
+fn sync_log_parent_dir() {
+    if let Some(parent) = std::path::Path::new(SOFT_REBOOT_LOG).parent()
+        && let Ok(dir) = File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+}
+
+fn reset_soft_reboot_log(message: &str) {
+    if let Some(parent) = std::path::Path::new(SOFT_REBOOT_LOG).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(SOFT_REBOOT_LOG)
+    {
+        let _ = writeln!(file, "{message}");
+        let _ = file.flush();
+        let _ = file.sync_all();
+    }
+    sync_log_parent_dir();
+}
+
 fn append_soft_reboot_log(message: &str) {
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -152,6 +182,8 @@ fn append_soft_reboot_log(message: &str) {
         .open(SOFT_REBOOT_LOG)
     {
         let _ = writeln!(file, "[{timestamp}] {message}");
+        let _ = file.flush();
+        let _ = file.sync_all();
     }
 }
 
@@ -508,6 +540,256 @@ fn spawn_start_watchdog(done: Arc<AtomicBool>) {
         });
 }
 
+fn zygote_services() -> Vec<&'static str> {
+    let mut services = vec!["zygote"];
+    if !matches!(
+        utils::getprop("ro.zygote").as_deref(),
+        Some("zygote32" | "zygote64")
+    ) && utils::getprop("init.svc.zygote_secondary").is_some()
+    {
+        services.push("zygote_secondary");
+    }
+    services
+}
+
+fn set_init_ctl(prop: &CStr, service: &str) -> bool {
+    let Ok(value) = CString::new(service) else {
+        return false;
+    };
+    // SAFETY: both pointers are valid NUL-terminated strings.
+    let ret = unsafe { libc::__system_property_set(prop.as_ptr(), value.as_ptr()) };
+    if ret != 0 {
+        let prop_name = prop.to_string_lossy();
+        warn!("failed to set {prop_name}={service}: {ret}");
+        append_soft_reboot_log(&format!("{prop_name} {service} failed: {ret}"));
+        return false;
+    }
+    true
+}
+
+/// Stop or start only zygote (and zygote_secondary if present) via init ctl
+/// properties, leaving surfaceflinger, audioserver and netd running.
+fn control_zygote(start: bool) -> bool {
+    let mut services = zygote_services();
+    if !start {
+        services.reverse();
+    }
+    let prop = if start { c"ctl.start" } else { c"ctl.stop" };
+    let mut ok = true;
+    for service in services {
+        append_soft_reboot_log(&format!("{} {service}", prop.to_string_lossy()));
+        if !set_init_ctl(prop, service) && service != "zygote_secondary" {
+            ok = false;
+        }
+    }
+    ok
+}
+
+fn restart_zygote_direct() -> bool {
+    let mut ok = true;
+    for service in zygote_services() {
+        append_soft_reboot_log(&format!("ctl.restart {service}"));
+        if !set_init_ctl(c"ctl.restart", service) {
+            let fallback_ok = Command::new("/system/bin/setprop")
+                .args(["ctl.restart", service])
+                .status()
+                .is_ok_and(|s| s.success());
+            append_soft_reboot_log(&format!(
+                "setprop ctl.restart {service} fallback ok={fallback_ok}"
+            ));
+            if !fallback_ok && service != "zygote_secondary" {
+                ok = false;
+            }
+        }
+    }
+    ok
+}
+
+fn wait_for_zygote_stopped(services: &[&str], timeout: Duration) -> bool {
+    let _ = sys_prop::init();
+    let deadline = Instant::now() + timeout;
+    loop {
+        let mut running = Vec::new();
+        for &service in services {
+            let prop = format!("init.svc.{service}");
+            if matches!(
+                sys_prop::get(&prop).as_deref(),
+                Some("running" | "restarting" | "starting" | "stopping")
+            ) {
+                running.push(service);
+            }
+        }
+        if running.is_empty() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            let list = running.join(", ");
+            warn!("zygote still running after {}s: {list}", timeout.as_secs());
+            append_soft_reboot_log(&format!(
+                "zygote still running after {}s: {list}",
+                timeout.as_secs()
+            ));
+            return false;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn ensure_zygote_started_late_load() {
+    let _ = sys_prop::init();
+    for attempt in 1..=3 {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match sys_prop::get("init.svc.zygote").as_deref() {
+                Some("running" | "restarting" | "starting") | None => return,
+                _ => {}
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        warn!("zygote is not running after late-load start (attempt {attempt})");
+        append_soft_reboot_log(&format!(
+            "zygote is not running after late-load start (attempt {attempt})"
+        ));
+        if attempt == 1 {
+            let _ = control_zygote(true);
+        } else if attempt == 2 {
+            let _ = restart_zygote_direct();
+        }
+    }
+    warn!("zygote did not come back after 3 late-load start attempts");
+    append_soft_reboot_log("zygote did not come back after 3 late-load start attempts");
+}
+
+fn spawn_zygote_start_watchdog(done: Arc<AtomicBool>) {
+    let _ = thread::Builder::new()
+        .name("soft-reboot-zygote-watchdog".to_string())
+        .spawn(move || {
+            let deadline = Instant::now() + LATE_LOAD_STAGE_WATCHDOG;
+            while Instant::now() < deadline {
+                if done.load(Ordering::SeqCst) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(200));
+            }
+            if done
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                return;
+            }
+            warn!(
+                "late-load stage did not finish in {}s, starting zygote anyway",
+                LATE_LOAD_STAGE_WATCHDOG.as_secs()
+            );
+            append_soft_reboot_log("late-load stage watchdog timeout, starting zygote");
+            if !control_zygote(true) {
+                let _ = restart_zygote_direct();
+            }
+        });
+}
+
+/// Lighter soft reboot path for late-load / jailbreak mode.
+///
+/// Stopping surfaceflinger/audioserver/netd via `/system/bin/stop`, resetting
+/// `sys.boot_completed=0`, or running full boot-time `on_post_fs_data`
+/// (including preinit regeneration and bootlog capture) can freeze and trigger
+/// a hardware watchdog reset on devices such as Samsung Galaxy Z Fold 8.
+///
+/// Instead, keep core vendor/display services up, stop only zygote, replay the
+/// late-load (or legacy post-fs-data) module stage so Zygisk daemons attach to
+/// init before the new zygote spawns, start zygote, and run service +
+/// boot-completed stages.
+fn late_load_soft_reboot() {
+    step("late-load soft_reboot!");
+    utils::umask(0);
+
+    if let Err(e) = reset_crash_recovery_state() {
+        warn!("reset crash recovery state failed: {e:#}");
+        append_soft_reboot_log(&format!("reset crash recovery state failed: {e:#}"));
+    }
+
+    step("emulated-soft-reboot stage");
+    run_stage(
+        "emulated-soft-reboot",
+        ScriptWait::Until(Instant::now() + defs::EMULATED_SOFT_REBOOT_TIMEOUT),
+    );
+    step("emulated-soft-reboot stage done");
+
+    step("late-load module housekeeping");
+    if let Err(e) = crate::module_config::clear_all_temp_configs() {
+        warn!("clear temp configs failed: {e}");
+    }
+    crate::module::init_module_dirs();
+    crate::hot_install::clean_trash();
+    if let Err(e) = handle_updated_modules() {
+        warn!("handle updated modules failed: {e}");
+    }
+    if let Err(e) = prune_modules() {
+        warn!("prune modules failed: {e}");
+    }
+    if let Err(e) = restorecon::restorecon() {
+        warn!("restorecon failed: {e}");
+    }
+    if crate::module::load_sepolicy_rule().is_err() {
+        warn!("load sepolicy.rule failed");
+    }
+    if let Err(e) = crate::profile::apply_sepolies() {
+        warn!("apply root profile sepolicy failed: {e}");
+    }
+    crate::feature::init_forced_features();
+    if let Err(e) = crate::feature::init_features() {
+        warn!("init features failed: {e}");
+    }
+
+    let services = zygote_services();
+    let start_done = Arc::new(AtomicBool::new(false));
+    spawn_zygote_start_watchdog(Arc::clone(&start_done));
+
+    step("stop zygote");
+    let stop_ok = control_zygote(false);
+    let zygote_stopped = stop_ok && wait_for_zygote_stopped(&services, ZYGOTE_STOP_TIMEOUT);
+    append_soft_reboot_log(&format!(
+        "stop zygote done (stop_ok={stop_ok}, stopped={zygote_stopped})"
+    ));
+
+    step("late-load stage");
+    let wait = ScriptWait::Until(Instant::now() + defs::BOOT_STAGE_TIMEOUT);
+    let stage_result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let res = run_late_load_stage(wait);
+        append_soft_reboot_log(&format!(
+            "late-load stage done (legacy post-fs-data={})",
+            res.legacy_post_fs_data
+        ));
+        if let Err(e) = crate::module::load_system_prop() {
+            warn!("load system.prop failed: {e}");
+        }
+        if let Err(e) = metamodule::exec_mount_script(defs::MODULE_DIR) {
+            warn!("execute metamodule mount failed: {e}");
+        }
+        run_stage("post-mount", wait);
+    }));
+    if stage_result.is_err() {
+        error!("late-load stage panicked");
+        append_soft_reboot_log("late-load stage panicked");
+    }
+
+    start_done.store(true, Ordering::SeqCst);
+    step("start zygote");
+    if !zygote_stopped || !control_zygote(true) {
+        let _ = restart_zygote_direct();
+    }
+    ensure_zygote_started_late_load();
+
+    step("service stage");
+    run_stage("service", ScriptWait::NoWait);
+    step("boot-completed stage");
+    run_stage("boot-completed", ScriptWait::NoWait);
+    step("late-load soft_reboot finished");
+}
+
 pub fn soft_reboot() -> Result<()> {
     // check it avoid user click "soft_reboot" in manager when version mismatch
     if let Err(e) = ksucalls::ensure_uapi_version_matched() {
@@ -516,10 +798,7 @@ pub fn soft_reboot() -> Result<()> {
     }
 
     utils::daemonize_with(true, || -> Result<()> {
-        let _ = std::fs::write(
-            SOFT_REBOOT_LOG,
-            format!("soft reboot started (pid {})\n", std::process::id()),
-        );
+        reset_soft_reboot_log(&format!("soft reboot started (pid {})", std::process::id()));
         install_panic_logger();
         if let Err(e) = switch_mnt_ns(1) {
             // The Manager invokes soft reboot through `su -g` (global mount namespace) already;
@@ -532,6 +811,13 @@ pub fn soft_reboot() -> Result<()> {
         }
         Ok(())
     })?;
+
+    if ksucalls::is_late_load() {
+        late_load_soft_reboot();
+        unsafe {
+            _exit(0);
+        }
+    }
 
     step("emulating soft_reboot!");
     if let Err(e) = reset_boot_completed() {

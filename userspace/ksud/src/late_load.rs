@@ -57,6 +57,8 @@ fn append_late_load_log(message: &str) {
         .open(LATE_LOAD_LOG)
     {
         let _ = writeln!(file, "[{timestamp}] {message}");
+        let _ = file.flush();
+        let _ = file.sync_all();
     }
 }
 

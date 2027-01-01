@@ -100,7 +100,9 @@ pub fn on_post_fs_data() -> Result<()> {
     // Refresh /metadata/watchdog/ksu/{modules.rc,preinit/} so the next boot's kernel hook sees the
     // current module set. Acts as a safety net when state was changed outside
     // of ksud's normal mutation commands.
-    if let Err(e) = crate::module::regenerate_preinit() {
+    if !ksucalls::is_late_load()
+        && let Err(e) = crate::module::regenerate_preinit()
+    {
         warn!("regenerate preinit failed: {e:#}");
     }
 
